@@ -1,4 +1,5 @@
 """Linker P/R/F1 scoring."""
+from collections import defaultdict
 from linker.types import LinkResult, GoldSpan
 
 
@@ -23,15 +24,64 @@ def score(predictions: list[LinkResult], gold: list[GoldSpan]) -> dict:
 
     Returns {'precision': float, 'recall': float, 'f1': float}.
     """
-    # TODO:
-    # 1. Build a gold-span index keyed by (doc_id, start, end) for fast lookup.
-    # 2. Filter predictions to the gold span set per the methodology.
-    # 3. For each doc_id in gold, accumulate TP / FP / FN per the rules above
-    #    (TN-NIL is informational only — not in P or R).
-    # 4. Compute per-doc P, R, F1 (with 0/0 convention: P=R=F1=0 when the
-    #    denominator is 0; skip docs with no gold spans entirely).
-    # 5. Macro-average the per-doc metrics; return the dict.
-    raise NotImplementedError(
-        "score() is not yet implemented — implement the triple-stated "
-        "methodology described in this docstring."
-    )
+    gold_index = {}
+    gold_by_doc = defaultdict(list)
+    for g in gold:
+        key = (g.doc_id, g.start, g.end)
+        gold_index[key] = g
+        gold_by_doc[g.doc_id].append(g)
+
+    pred_index = {}
+    for p in predictions:
+        key = (p.doc_id, p.start, p.end)
+        if key in gold_index:
+            pred_index[key] = p
+
+    per_doc_metrics = []
+
+    for doc_id, gold_spans in gold_by_doc.items():
+        if not gold_spans:
+            continue
+
+        tp = fp = fn = 0
+
+        for g in gold_spans:
+            key = (g.doc_id, g.start, g.end)
+            p = pred_index.get(key)
+
+            gold_is_nil = g.gold_node_id is None
+            pred_is_nil = (p is None) or (p.predicted_node_id is None)
+            pred_tuple = (p.predicted_node_id, p.predicted_type_label) if p else None
+            gold_tuple = (g.gold_node_id, g.gold_type_label)
+
+            if gold_is_nil:
+                if not pred_is_nil:
+                    fp += 1
+                # NIL prediction on NIL gold = true negative, not counted
+            else:
+                if pred_is_nil:
+                    fn += 1
+                elif pred_tuple == gold_tuple:
+                    tp += 1
+                else:
+                    fp += 1
+                    fn += 1
+
+        precision_denom = tp + fp
+        recall_denom = tp + fn
+
+        precision = tp / precision_denom if precision_denom > 0 else 0.0
+        recall = tp / recall_denom if recall_denom > 0 else 0.0
+        f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
+
+        per_doc_metrics.append((precision, recall, f1))
+
+    if not per_doc_metrics:
+        return {"precision": 0.0, "recall": 0.0, "f1": 0.0}
+
+    n = len(per_doc_metrics)
+    return {
+        "precision": sum(m[0] for m in per_doc_metrics) / n,
+        "recall": sum(m[1] for m in per_doc_metrics) / n,
+        "f1": sum(m[2] for m in per_doc_metrics) / n,
+    }

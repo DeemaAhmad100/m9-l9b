@@ -28,55 +28,101 @@ Returns: (chosen_candidate_dict_or_None, reason_token).
 
 
 # NER label -> set of KG labels that are directly type-compatible.
-# Learner extends this table for the full evaluation set; two seed entries
-# are provided as exemplars.
 NER_LABEL_TO_KG_TYPE: dict[str, set[str]] = {
     "PERSON": {"Author"},
     "ORG": {"Author"},
-    # TODO: extend NER_LABEL_TO_KG_TYPE with at minimum the following NER
-    # labels used in the dev/test splits: "GPE", "FOOD", "INGREDIENT",
-    # "TECHNIQUE". Refer to data/README.md for the gold-span NER
-    # label distribution and to the §2.1 schema labels (Recipe, Cuisine,
-    # Ingredient, Author, Technique).
+    "GPE": {"Cuisine"},
+    "FOOD": {"Cuisine", "Ingredient"},
+    "INGREDIENT": {"Ingredient"},
+    "TECHNIQUE": {"Technique"},
 }
 
 
-def disambiguate(
-    driver,
-    candidates_: list[dict],
-    ner_label: str,
-    doc_resolved: list,
-) -> tuple[dict | None, str]:
-    """Return (chosen_candidate_or_None, reason_token).
+def _filter_by_type(pool, allowed_types):
+    if not allowed_types:
+        return pool
+    return [c for c in pool if set(c["labels"]) & allowed_types]
 
-    See the module docstring for the required signals and reason tokens.
 
-    Implementation guidance:
-      - Handle the trivial cases first (empty list, length-1 list).
-      - Apply the NER_LABEL_TO_KG_TYPE filter. If exactly one candidate
-        survives, return it with reason "resolved-by-type".
-      - For the hierarchical case, the load-bearing Cypher shape is:
+def _ancestor_labels(driver, cand_id):
+    with driver.session() as session:
+        result = session.run(
+            """
             MATCH (c:Entity {id: $cand_id})
             MATCH (c)-[:SUBCLASS_OF*0..]->(ancestor:Entity)
             RETURN collect(labels(ancestor)) AS ancestor_labels
-        Then check whether ancestor labels intersect the type-compatible
-        set. The "*0.." length means the candidate itself counts as a
-        depth-0 ancestor, so a direct match resolves here too.
-      - For co-occurrence, MATCH a 1-hop neighbourhood from each candidate
-        and count how many doc_resolved node ids appear in it. Highest
-        count wins; ties fall through to "nil-ambiguous".
-    """
-    # TODO:
-    # 1. Empty candidates -> return (None, "nil-no-candidates").
-    # 2. Length-1 candidates -> return (candidates_[0], "resolved-unique").
-    # 3. Apply NER_LABEL_TO_KG_TYPE filter; on exactly one survivor return
-    #    (survivor, "resolved-by-type").
-    # 4. Apply hierarchical traversal via [:SUBCLASS_OF*0..] over driver;
-    #    on exactly one survivor return (survivor, "resolved-by-hierarchy").
-    # 5. Apply co-occurrence ranking against doc_resolved;
-    #    return (winner, "resolved-by-context") when there is a clear winner.
-    # 6. Otherwise return (None, "nil-ambiguous").
-    raise NotImplementedError(
-        "disambiguate() is not yet implemented — see the Reading's "
-        "Entity Linking and the Lab guide's Disambiguation Strategy section."
-    )
+            """,
+            cand_id=cand_id,
+        )
+        record = result.single()
+        flat = set()
+        if record:
+            for labels_list in record["ancestor_labels"]:
+                flat.update(labels_list)
+        return flat
+
+
+def _filter_by_hierarchy(driver, pool, allowed_types):
+    if not allowed_types:
+        return pool
+    survivors = []
+    for c in pool:
+        if _ancestor_labels(driver, c["id"]) & allowed_types:
+            survivors.append(c)
+    return survivors
+
+
+def _co_occurrence_overlap(driver, cand_id, resolved_ids):
+    if not resolved_ids:
+        return 0
+    with driver.session() as session:
+        result = session.run(
+            """
+            MATCH (c:Entity {id: $cand_id})-[]-(neighbor:Entity)
+            WHERE neighbor.id IN $resolved_ids
+            RETURN count(neighbor) AS overlap
+            """,
+            cand_id=cand_id,
+            resolved_ids=resolved_ids,
+        )
+        record = result.single()
+        return record["overlap"] if record else 0
+
+
+def disambiguate(driver, candidates_, ner_label, doc_resolved):
+    if not candidates_:
+        return None, "nil-no-candidates"
+
+    if len(candidates_) == 1:
+        return candidates_[0], "resolved-unique"
+
+    allowed_types = NER_LABEL_TO_KG_TYPE.get(ner_label, set())
+
+    pool = candidates_
+    type_survivors = _filter_by_type(pool, allowed_types)
+    if len(type_survivors) == 1:
+        return type_survivors[0], "resolved-by-type"
+    if type_survivors:
+        pool = type_survivors
+
+    hierarchy_survivors = _filter_by_hierarchy(driver, pool, allowed_types)
+    if len(hierarchy_survivors) == 1:
+        return hierarchy_survivors[0], "resolved-by-hierarchy"
+    if hierarchy_survivors:
+        pool = hierarchy_survivors
+
+    resolved_ids = [
+        r.predicted_node_id for r in doc_resolved if r.predicted_node_id is not None
+    ]
+    if resolved_ids and len(pool) >= 2:
+        overlaps = {
+            c["id"]: _co_occurrence_overlap(driver, c["id"], resolved_ids)
+            for c in pool
+        }
+        max_overlap = max(overlaps.values())
+        if max_overlap > 0:
+            winners = [c for c in pool if overlaps[c["id"]] == max_overlap]
+            if len(winners) == 1:
+                return winners[0], "resolved-by-context"
+
+    return None, "nil-ambiguous"
